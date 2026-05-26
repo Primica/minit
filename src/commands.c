@@ -4,6 +4,8 @@
 #include "index.h"
 #include "object_store.h"
 
+#include <dirent.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -24,13 +26,53 @@ static int minit_exists(void) {
     return stat(MINIT_DIR, &st) == 0 && S_ISDIR(st.st_mode);
 }
 
-static int read_head(char *buffer, size_t buffer_size) {
-    FILE *fp = fopen(".minit/HEAD", "r");
+static int ensure_dir(const char *path) {
+    if (mkdir(path, 0755) != 0 && access(path, F_OK) != 0) {
+        return -1;
+    }
+    return 0;
+}
+
+static int write_file_atomic(const char *path, const char *content) {
+    char lock_path[256];
+    FILE *fp;
+
+    if (snprintf(lock_path, sizeof(lock_path), "%s.lock", path) >= (int) sizeof(lock_path)) {
+        return -1;
+    }
+    if (access(lock_path, F_OK) == 0) {
+        return -1;
+    }
+
+    fp = fopen(lock_path, "wb");
+    if (fp == NULL) {
+        return -1;
+    }
+    if (fwrite(content, 1, strlen(content), fp) != strlen(content)) {
+        fclose(fp);
+        unlink(lock_path);
+        return -1;
+    }
+    if (fclose(fp) != 0) {
+        unlink(lock_path);
+        return -1;
+    }
+    if (rename(lock_path, path) != 0) {
+        unlink(lock_path);
+        return -1;
+    }
+    return 0;
+}
+
+static int read_file_trimmed(const char *path, char *buffer, size_t buffer_size) {
+    FILE *fp = fopen(path, "r");
     size_t n;
+
     if (fp == NULL) {
         buffer[0] = '\0';
         return 0;
     }
+
     n = fread(buffer, 1, buffer_size - 1, fp);
     buffer[n] = '\0';
     fclose(fp);
@@ -38,6 +80,88 @@ static int read_head(char *buffer, size_t buffer_size) {
         buffer[--n] = '\0';
     }
     return 0;
+}
+
+static int oid_is_valid_hex(const char *oid) {
+    size_t i;
+    if (oid == NULL || strlen(oid) != 40) {
+        return 0;
+    }
+    for (i = 0; i < 40; ++i) {
+        char c = oid[i];
+        if (!((c >= '0' && c <= '9') ||
+              (c >= 'a' && c <= 'f') ||
+              (c >= 'A' && c <= 'F'))) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static int read_head_target_ref(char *buffer, size_t buffer_size) {
+    char head_content[256];
+
+    read_file_trimmed(".minit/HEAD", head_content, sizeof(head_content));
+    if (strncmp(head_content, "ref: ", 5) == 0) {
+        strncpy(buffer, head_content + 5, buffer_size - 1);
+        buffer[buffer_size - 1] = '\0';
+        return 0;
+    }
+
+    buffer[0] = '\0';
+    return 0;
+}
+
+static int read_head_oid(char *buffer, size_t buffer_size) {
+    char head_content[256];
+    char ref_path[256];
+
+    read_file_trimmed(".minit/HEAD", head_content, sizeof(head_content));
+    if (strncmp(head_content, "ref: ", 5) == 0) {
+        if (snprintf(ref_path, sizeof(ref_path), ".minit/%s", head_content + 5) >= (int) sizeof(ref_path)) {
+            return -1;
+        }
+        if (read_file_trimmed(ref_path, buffer, buffer_size) != 0) {
+            return -1;
+        }
+        if (buffer[0] == '\0') {
+            return 0;
+        }
+        return oid_is_valid_hex(buffer) ? 0 : -1;
+    }
+
+    strncpy(buffer, head_content, buffer_size - 1);
+    buffer[buffer_size - 1] = '\0';
+    if (buffer[0] == '\0') {
+        return 0;
+    }
+    return oid_is_valid_hex(buffer) ? 0 : -1;
+}
+
+static int write_head_oid(const char *oid) {
+    char ref_name[256];
+    char ref_path[256];
+    char oid_line[64];
+
+    if (!oid_is_valid_hex(oid)) {
+        return -1;
+    }
+
+    read_head_target_ref(ref_name, sizeof(ref_name));
+    if (ref_name[0] != '\0') {
+        if (snprintf(ref_path, sizeof(ref_path), ".minit/%s", ref_name) >= (int) sizeof(ref_path)) {
+            return -1;
+        }
+        if (snprintf(oid_line, sizeof(oid_line), "%s\n", oid) >= (int) sizeof(oid_line)) {
+            return -1;
+        }
+        return write_file_atomic(ref_path, oid_line);
+    }
+
+    if (snprintf(oid_line, sizeof(oid_line), "%s\n", oid) >= (int) sizeof(oid_line)) {
+        return -1;
+    }
+    return write_file_atomic(".minit/HEAD", oid_line);
 }
 
 static int path_in_scope(const char *path, const char *scope) {
@@ -52,7 +176,63 @@ static int path_in_scope(const char *path, const char *scope) {
     return strncmp(path, scope, n) == 0 && path[n] == '/';
 }
 
+static int path_rewrite_for_move(const char *path, const char *src, const char *dst, char out_path[PATH_MAX]) {
+    size_t src_len = strlen(src);
+    if (strcmp(path, src) == 0) {
+        if (snprintf(out_path, PATH_MAX, "%s", dst) >= PATH_MAX) {
+            return -1;
+        }
+        return 0;
+    }
+    if (!path_in_scope(path, src)) {
+        return -1;
+    }
+    if (snprintf(out_path, PATH_MAX, "%s/%s", dst, path + src_len + 1) >= PATH_MAX) {
+        return -1;
+    }
+    return 0;
+}
+
+static int parse_commit_header_oid(const char *line, const char *prefix, char out_oid[41]) {
+    size_t prefix_len = strlen(prefix);
+    if (strncmp(line, prefix, prefix_len) != 0) {
+        return 0;
+    }
+    if (strlen(line + prefix_len) != 40) {
+        return -1;
+    }
+    strncpy(out_oid, line + prefix_len, 40);
+    out_oid[40] = '\0';
+    return oid_is_valid_hex(out_oid) ? 1 : -1;
+}
+
+static int parse_tree_line_oid(const char *line, char out_oid[41]) {
+    const char *sp1 = strchr(line, ' ');
+    const char *sp2;
+    const char *tab;
+
+    if (sp1 == NULL) {
+        return 0;
+    }
+    sp2 = strchr(sp1 + 1, ' ');
+    if (sp2 == NULL) {
+        return 0;
+    }
+    if (strncmp(sp1 + 1, "blob", 4) != 0 && strncmp(sp1 + 1, "tree", 4) != 0) {
+        return 0;
+    }
+    tab = strchr(sp2 + 1, '\t');
+    if (tab == NULL || (size_t) (tab - (sp2 + 1)) != 40) {
+        return -1;
+    }
+    memcpy(out_oid, sp2 + 1, 40);
+    out_oid[40] = '\0';
+    return oid_is_valid_hex(out_oid) ? 1 : -1;
+}
+
 int cmd_init(void) {
+    Index index;
+
     if (minit_exists()) {
         printf("Repository already initialized in .minit\n");
         return 0;
@@ -66,27 +246,30 @@ int cmd_init(void) {
         perror("mkdir .minit/commits");
         return 1;
     }
+    if (ensure_dir(".minit/refs") != 0 || ensure_dir(".minit/refs/heads") != 0) {
+        fprintf(stderr, "Failed to initialize refs\n");
+        return 1;
+    }
     if (object_store_init() != 0) {
         fprintf(stderr, "Failed to initialize object store\n");
         return 1;
     }
 
-    Index index;
     index_init(&index);
-    if (index_save(&index) != 0) {
+    if (index_save_with_lock(&index) != 0) {
         index_free(&index);
         fprintf(stderr, "Failed to initialize index\n");
         return 1;
     }
     index_free(&index);
 
-    {
-        FILE *head = fopen(".minit/HEAD", "w");
-        if (head == NULL) {
-            fprintf(stderr, "Failed to initialize HEAD\n");
-            return 1;
-        }
-        fclose(head);
+    if (write_file_atomic(".minit/HEAD", "ref: refs/heads/main\n") != 0) {
+        fprintf(stderr, "Failed to initialize HEAD\n");
+        return 1;
+    }
+    if (write_file_atomic(".minit/refs/heads/main", "") != 0) {
+        fprintf(stderr, "Failed to initialize main ref\n");
+        return 1;
     }
 
     printf("Initialized empty minit repository in .minit\n");
@@ -197,7 +380,7 @@ int cmd_add(int argc, char **argv) {
         path_list_free(&paths);
     }
 
-    if (index_save(&index) != 0) {
+    if (index_save_with_lock(&index) != 0) {
         fprintf(stderr, "Failed to save index\n");
         index_free(&index);
         return 1;
@@ -232,6 +415,159 @@ int cmd_add(int argc, char **argv) {
         printf("\n");
     }
     return had_pathspec_error ? 1 : 0;
+}
+
+int cmd_rm(int argc, char **argv) {
+    Index index;
+    size_t removed = 0;
+    int had_pathspec_error = 0;
+    int i;
+
+    if (!minit_exists()) {
+        fprintf(stderr, "Not a minit repository. Run `minit init` first.\n");
+        return 1;
+    }
+    if (argc < 1) {
+        fprintf(stderr, "Usage: minit rm <path...>\n");
+        return 1;
+    }
+
+    index_init(&index);
+    if (index_load(&index) != 0) {
+        fprintf(stderr, "Failed to load index\n");
+        index_free(&index);
+        return 1;
+    }
+
+    for (i = 0; i < argc; ++i) {
+        size_t k;
+        int removed_here = 0;
+        for (k = index.count; k > 0; --k) {
+            const IndexEntry *entry = &index.entries[k - 1];
+            if (!path_in_scope(entry->path, argv[i])) {
+                continue;
+            }
+            if (access(entry->path, F_OK) == 0 && unlink(entry->path) != 0) {
+                fprintf(stderr, "Failed to remove file: %s\n", entry->path);
+                index_free(&index);
+                return 1;
+            }
+            if (index_remove(&index, entry->path) > 0) {
+                removed += 1;
+                removed_here += 1;
+            }
+        }
+        if (removed_here == 0) {
+            fprintf(stderr, "pathspec '%s' did not match any tracked files\n", argv[i]);
+            had_pathspec_error = 1;
+        }
+    }
+
+    if (index_save_with_lock(&index) != 0) {
+        fprintf(stderr, "Failed to save index\n");
+        index_free(&index);
+        return 1;
+    }
+
+    index_free(&index);
+    printf("Removed %zu path(s)\n", removed);
+    return had_pathspec_error ? 1 : 0;
+}
+
+int cmd_mv(int argc, char **argv) {
+    Index index;
+    const char *src;
+    const char *dst;
+    size_t i;
+    size_t moved = 0;
+
+    if (!minit_exists()) {
+        fprintf(stderr, "Not a minit repository. Run `minit init` first.\n");
+        return 1;
+    }
+    if (argc != 2) {
+        fprintf(stderr, "Usage: minit mv <old> <new>\n");
+        return 1;
+    }
+
+    src = argv[0];
+    dst = argv[1];
+
+    index_init(&index);
+    if (index_load(&index) != 0) {
+        fprintf(stderr, "Failed to load index\n");
+        index_free(&index);
+        return 1;
+    }
+
+    for (i = 0; i < index.count; ++i) {
+        if (path_in_scope(index.entries[i].path, src)) {
+            moved += 1;
+        }
+    }
+    if (moved == 0) {
+        fprintf(stderr, "pathspec '%s' did not match any tracked files\n", src);
+        index_free(&index);
+        return 1;
+    }
+
+    for (i = 0; i < index.count; ++i) {
+        char rewritten[PATH_MAX];
+        size_t j;
+        if (!path_in_scope(index.entries[i].path, src)) {
+            continue;
+        }
+        if (path_rewrite_for_move(index.entries[i].path, src, dst, rewritten) != 0) {
+            fprintf(stderr, "Invalid move destination\n");
+            index_free(&index);
+            return 1;
+        }
+        for (j = 0; j < index.count; ++j) {
+            if (i == j || path_in_scope(index.entries[j].path, src)) {
+                continue;
+            }
+            if (strcmp(index.entries[j].path, rewritten) == 0) {
+                fprintf(stderr, "Destination path already tracked: %s\n", rewritten);
+                index_free(&index);
+                return 1;
+            }
+        }
+    }
+
+    if (rename(src, dst) != 0) {
+        perror("rename");
+        index_free(&index);
+        return 1;
+    }
+
+    for (i = 0; i < index.count; ++i) {
+        char rewritten[PATH_MAX];
+        char *next_path;
+        if (!path_in_scope(index.entries[i].path, src)) {
+            continue;
+        }
+        if (path_rewrite_for_move(index.entries[i].path, src, dst, rewritten) != 0) {
+            index_free(&index);
+            return 1;
+        }
+        next_path = strdup(rewritten);
+        if (next_path == NULL) {
+            index_free(&index);
+            return 1;
+        }
+        free(index.entries[i].path);
+        index.entries[i].path = next_path;
+    }
+
+    if (index_save_with_lock(&index) != 0) {
+        fprintf(stderr, "Failed to save index\n");
+        index_free(&index);
+        return 1;
+    }
+
+    index_free(&index);
+    printf("Moved %zu path(s)\n", moved);
+    return 0;
 }
 
 int cmd_status(void) {
@@ -315,7 +651,6 @@ int cmd_commit(int argc, char **argv) {
     size_t commit_cap;
     size_t commit_len;
     time_t now;
-    FILE *fp;
 
     if (!minit_exists()) {
         fprintf(stderr, "Not a minit repository. Run `minit init` first.\n");
@@ -387,7 +722,11 @@ int cmd_commit(int argc, char **argv) {
     }
     free(tree_payload);
 
-    read_head(parent, sizeof(parent));
+    if (read_head_oid(parent, sizeof(parent)) != 0) {
+        fprintf(stderr, "Failed to resolve HEAD\n");
+        index_free(&index);
+        return 1;
+    }
     now = time(NULL);
 
     commit_cap = 2048 + strlen(message);
@@ -415,14 +754,11 @@ int cmd_commit(int argc, char **argv) {
     }
     free(commit_payload);
 
-    fp = fopen(".minit/HEAD", "w");
-    if (fp == NULL) {
+    if (write_head_oid(commit_oid) != 0) {
         fprintf(stderr, "Failed to update HEAD\n");
         index_free(&index);
         return 1;
     }
-    fprintf(fp, "%s\n", commit_oid);
-    fclose(fp);
 
     {
         FILE *log = fopen(".minit/commits.log", "a");
@@ -447,7 +783,10 @@ int cmd_log(void) {
         return 1;
     }
 
-    read_head(current, sizeof(current));
+    if (read_head_oid(current, sizeof(current)) != 0) {
+        fprintf(stderr, "Failed to resolve HEAD\n");
+        return 1;
+    }
     if (current[0] == '\0') {
         printf("No commits yet\n");
         return 0;
@@ -518,5 +857,203 @@ int cmd_log(void) {
         printf("No commits yet\n");
     }
 
+    return 0;
+}
+
+int cmd_fsck(void) {
+    char head_oid[128];
+    PathList queue;
+    PathList visited;
+    size_t idx;
+    size_t verified = 0;
+
+    if (!minit_exists()) {
+        fprintf(stderr, "Not a minit repository. Run `minit init` first.\n");
+        return 1;
+    }
+
+    if (read_head_oid(head_oid, sizeof(head_oid)) != 0) {
+        fprintf(stderr, "fsck: invalid HEAD or ref target\n");
+        return 1;
+    }
+
+    path_list_init(&queue);
+    path_list_init(&visited);
+
+    if (head_oid[0] != '\0') {
+        if (path_list_push_unique(&queue, head_oid) != 0) {
+            path_list_free(&queue);
+            path_list_free(&visited);
+            fprintf(stderr, "fsck: out of memory\n");
+            return 1;
+        }
+    }
+
+    for (idx = 0; idx < queue.count; ++idx) {
+        const char *oid = queue.items[idx];
+        char *type = NULL;
+        unsigned char *payload = NULL;
+        size_t payload_len = 0;
+
+        if (path_list_contains(&visited, oid)) {
+            continue;
+        }
+        if (path_list_push_unique(&visited, oid) != 0) {
+            path_list_free(&queue);
+            path_list_free(&visited);
+            fprintf(stderr, "fsck: out of memory\n");
+            return 1;
+        }
+
+        if (object_store_verify(oid) != 0) {
+            path_list_free(&queue);
+            path_list_free(&visited);
+            fprintf(stderr, "fsck: object corrupted: %s\n", oid);
+            return 1;
+        }
+
+        if (object_store_read(oid, &type, &payload, &payload_len) != 0) {
+            path_list_free(&queue);
+            path_list_free(&visited);
+            fprintf(stderr, "fsck: cannot read object: %s\n", oid);
+            return 1;
+        }
+
+        verified += 1;
+
+        if (strcmp(type, "commit") == 0) {
+            char *cursor = (char *) payload;
+            while (cursor < (char *) payload + payload_len) {
+                char *line_end = strchr(cursor, '\n');
+                char line[256];
+                size_t line_len;
+                char linked_oid[41];
+                int parsed;
+
+                if (line_end == NULL) {
+                    line_end = (char *) payload + payload_len;
+                }
+                line_len = (size_t) (line_end - cursor);
+                if (line_len == 0) {
+                    break;
+                }
+                if (line_len >= sizeof(line)) {
+                    free(type);
+                    free(payload);
+                    path_list_free(&queue);
+                    path_list_free(&visited);
+                    fprintf(stderr, "fsck: malformed commit: %s\n", oid);
+                    return 1;
+                }
+                memcpy(line, cursor, line_len);
+                line[line_len] = '\0';
+
+                parsed = parse_commit_header_oid(line, "tree ", linked_oid);
+                if (parsed == -1) {
+                    free(type);
+                    free(payload);
+                    path_list_free(&queue);
+                    path_list_free(&visited);
+                    fprintf(stderr, "fsck: malformed commit tree in %s\n", oid);
+                    return 1;
+                }
+                if (parsed == 1) {
+                    if (path_list_push_unique(&queue, linked_oid) != 0) {
+                        free(type);
+                        free(payload);
+                        path_list_free(&queue);
+                        path_list_free(&visited);
+                        fprintf(stderr, "fsck: out of memory\n");
+                        return 1;
+                    }
+                }
+
+                parsed = parse_commit_header_oid(line, "parent ", linked_oid);
+                if (parsed == -1) {
+                    free(type);
+                    free(payload);
+                    path_list_free(&queue);
+                    path_list_free(&visited);
+                    fprintf(stderr, "fsck: malformed commit parent in %s\n", oid);
+                    return 1;
+                }
+                if (parsed == 1) {
+                    if (path_list_push_unique(&queue, linked_oid) != 0) {
+                        free(type);
+                        free(payload);
+                        path_list_free(&queue);
+                        path_list_free(&visited);
+                        fprintf(stderr, "fsck: out of memory\n");
+                        return 1;
+                    }
+                }
+
+                cursor = line_end + 1;
+            }
+        } else if (strcmp(type, "tree") == 0) {
+            char *cursor = (char *) payload;
+            while (cursor < (char *) payload + payload_len) {
+                char *line_end = strchr(cursor, '\n');
+                char line[512];
+                size_t line_len;
+                char linked_oid[41];
+                int parsed;
+
+                if (line_end == NULL) {
+                    line_end = (char *) payload + payload_len;
+                }
+                line_len = (size_t) (line_end - cursor);
+                if (line_len == 0) {
+                    break;
+                }
+                if (line_len >= sizeof(line)) {
+                    free(type);
+                    free(payload);
+                    path_list_free(&queue);
+                    path_list_free(&visited);
+                    fprintf(stderr, "fsck: malformed tree: %s\n", oid);
+                    return 1;
+                }
+                memcpy(line, cursor, line_len);
+                line[line_len] = '\0';
+
+                parsed = parse_tree_line_oid(line, linked_oid);
+                if (parsed == -1) {
+                    free(type);
+                    free(payload);
+                    path_list_free(&queue);
+                    path_list_free(&visited);
+                    fprintf(stderr, "fsck: malformed tree entry in %s\n", oid);
+                    return 1;
+                }
+                if (parsed == 1) {
+                    if (path_list_push_unique(&queue, linked_oid) != 0) {
+                        free(type);
+                        free(payload);
+                        path_list_free(&queue);
+                        path_list_free(&visited);
+                        fprintf(stderr, "fsck: out of memory\n");
+                        return 1;
+                    }
+                }
+
+                cursor = line_end + 1;
+            }
+        } else if (strcmp(type, "blob") != 0) {
+            free(type);
+            free(payload);
+            path_list_free(&queue);
+            path_list_free(&visited);
+            fprintf(stderr, "fsck: unknown object type '%s' for %s\n", type, oid);
+            return 1;
+        }
+
+        free(type);
+        free(payload);
+    }
+
+    path_list_free(&queue);
+    path_list_free(&visited);
+    printf("fsck: ok, %zu object(s) verified\n", verified);
     return 0;
 }

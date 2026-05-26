@@ -26,6 +26,7 @@ void index_free(Index *index);
 
 int index_load(Index *index);
 int index_save(const Index *index);
+int index_save_with_lock(const Index *index);
 int index_upsert(Index *index, const char *path, uint64_t size, uint64_t mtime, uint64_t hash, const char *blob_oid);
 int index_remove(Index *index, const char *path);
 const IndexEntry *index_find(const Index *index, const char *path);

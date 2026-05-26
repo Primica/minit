@@ -26,6 +26,30 @@ int object_store_init(void) {
     return 0;
 }
 
+static int oid_is_valid_hex(const char *oid) {
+    size_t i;
+    if (oid == NULL || strlen(oid) != 40) {
+        return 0;
+    }
+    for (i = 0; i < 40; ++i) {
+        char c = oid[i];
+        if (!((c >= '0' && c <= '9') ||
+              (c >= 'a' && c <= 'f') ||
+              (c >= 'A' && c <= 'F'))) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static int object_path_from_oid(const char *oid, char path[96]) {
+    if (!oid_is_valid_hex(oid)) {
+        return -1;
+    }
+    snprintf(path, 96, ".minit/objects/%.2s/%s", oid, oid + 2);
+    return 0;
+}
+
 static int write_object(const char *type, const unsigned char *payload, size_t payload_len, char out_oid[41]) {
     char header[64];
     unsigned char *store_buf;
@@ -33,6 +57,7 @@ static int write_object(const char *type, const unsigned char *payload, size_t p
     size_t total_len;
     char dir_path[64];
     char file_path[96];
+    char lock_path[112];
     FILE *fp;
 
     if (object_store_init() != 0) {
@@ -64,7 +89,13 @@ static int write_object(const char *type, const unsigned char *payload, size_t p
         return 0;
     }
 
-    fp = fopen(file_path, "wb");
+    snprintf(lock_path, sizeof(lock_path), "%s.lock", file_path);
+    if (access(lock_path, F_OK) == 0) {
+        free(store_buf);
+        return -1;
+    }
+
+    fp = fopen(lock_path, "wb");
     if (fp == NULL) {
         free(store_buf);
         return -1;
@@ -72,11 +103,23 @@ static int write_object(const char *type, const unsigned char *payload, size_t p
 
     if (fwrite(store_buf, 1, total_len, fp) != total_len) {
         fclose(fp);
+        unlink(lock_path);
         free(store_buf);
         return -1;
     }
 
-    fclose(fp);
+    if (fclose(fp) != 0) {
+        unlink(lock_path);
+        free(store_buf);
+        return -1;
+    }
+
+    if (rename(lock_path, file_path) != 0) {
+        unlink(lock_path);
+        free(store_buf);
+        return -1;
+    }
+
     free(store_buf);
     return 0;
 }
@@ -143,7 +186,10 @@ int object_store_read(const char *oid, char **out_type, unsigned char **out_payl
     char *type;
     unsigned char *payload;
 
-    snprintf(path, sizeof(path), ".minit/objects/%.2s/%s", oid, oid + 2);
+    if (object_path_from_oid(oid, path) != 0) {
+        return -1;
+    }
+
     fp = fopen(path, "rb");
     if (fp == NULL) {
         return -1;
@@ -188,7 +234,22 @@ int object_store_read(const char *oid, char **out_type, unsigned char **out_payl
     memcpy(type, buf, type_len);
     type[type_len] = '\0';
 
-    payload_len = (size_t) size - (size_t) (nul - (char *) buf) - 1;
+    {
+        char *endptr = NULL;
+        unsigned long declared_size = strtoul(sep + 1, &endptr, 10);
+        if (endptr == NULL || endptr != nul) {
+            free(type);
+            free(buf);
+            return -1;
+        }
+        payload_len = (size_t) size - (size_t) (nul - (char *) buf) - 1;
+        if ((unsigned long) payload_len != declared_size) {
+            free(type);
+            free(buf);
+            return -1;
+        }
+    }
+
     payload = malloc(payload_len + 1);
     if (payload == NULL) {
         free(type);
@@ -202,5 +263,57 @@ int object_store_read(const char *oid, char **out_type, unsigned char **out_payl
     *out_payload = payload;
     *out_len = payload_len;
     free(buf);
+    return 0;
+}
+
+int object_store_verify(const char *oid) {
+    char path[96];
+    FILE *fp;
+    unsigned char *buf;
+    long size;
+    char actual_oid[41];
+
+    if (object_path_from_oid(oid, path) != 0) {
+        return -1;
+    }
+
+    fp = fopen(path, "rb");
+    if (fp == NULL) {
+        return -1;
+    }
+    if (fseek(fp, 0, SEEK_END) != 0) {
+        fclose(fp);
+        return -1;
+    }
+    size = ftell(fp);
+    if (size <= 0) {
+        fclose(fp);
+        return -1;
+    }
+    if (fseek(fp, 0, SEEK_SET) != 0) {
+        fclose(fp);
+        return -1;
+    }
+
+    buf = malloc((size_t) size);
+    if (buf == NULL) {
+        fclose(fp);
+        return -1;
+    }
+
+    if (fread(buf, 1, (size_t) size, fp) != (size_t) size) {
+        free(buf);
+        fclose(fp);
+        return -1;
+    }
+    fclose(fp);
+
+    sha1_hex(buf, (size_t) size, actual_oid);
+    free(buf);
+
+    if (strcmp(actual_oid, oid) != 0) {
+        return -1;
+    }
+
     return 0;
 }

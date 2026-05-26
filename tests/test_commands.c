@@ -33,7 +33,10 @@ TEST(init_creates_minit_directory_structure) {
     ASSERT_TRUE(dir_exists(".minit"));
     ASSERT_TRUE(dir_exists(".minit/objects"));
     ASSERT_TRUE(dir_exists(".minit/commits"));
+    ASSERT_TRUE(dir_exists(".minit/refs"));
+    ASSERT_TRUE(dir_exists(".minit/refs/heads"));
     ASSERT_TRUE(file_exists(".minit/HEAD"));
+    ASSERT_TRUE(file_exists(".minit/refs/heads/main"));
     ASSERT_TRUE(file_exists(".minit/index"));
     chdir(orig);
     free(orig);
@@ -47,17 +50,30 @@ TEST(init_twice_is_idempotent) {
     free(orig);
 }
 
-TEST(init_creates_empty_head) {
+TEST(init_creates_symbolic_head) {
     char *orig = chdir_temp_dir();
     ASSERT_INT_EQ(cmd_init(), 0);
-    FILE *fp = fopen(".minit/HEAD", "r");
-    ASSERT_NOT_NULL(fp);
     {
-        char buf[16];
-        size_t n = fread(buf, 1, sizeof(buf), fp);
-        ASSERT_SIZE_EQ(n, 0);
+        FILE *fp = fopen(".minit/HEAD", "r");
+        ASSERT_NOT_NULL(fp);
+        {
+            char buf[64] = {0};
+            size_t n = fread(buf, 1, sizeof(buf) - 1, fp);
+            buf[n] = '\0';
+            ASSERT_STR_EQ(buf, "ref: refs/heads/main\n");
+        }
+        fclose(fp);
     }
-    fclose(fp);
+    {
+        FILE *fp = fopen(".minit/refs/heads/main", "r");
+        ASSERT_NOT_NULL(fp);
+        {
+            char buf[8];
+            size_t n = fread(buf, 1, sizeof(buf), fp);
+            ASSERT_SIZE_EQ(n, 0);
+        }
+        fclose(fp);
+    }
     chdir(orig);
     free(orig);
 }
@@ -169,6 +185,103 @@ TEST(add_multiple_files_at_once) {
 }
 
 /* ==========================================================
+ * cmd_rm / cmd_mv
+ * ========================================================== */
+
+TEST(rm_removes_tracked_file_from_index_and_disk) {
+    char *orig = chdir_temp_dir();
+    Index index;
+
+    ASSERT_INT_EQ(cmd_init(), 0);
+    write_test_file("gone.txt", "bye");
+    ASSERT_INT_EQ(cmd_add(1, (char *[]){"gone.txt"}), 0);
+
+    ASSERT_INT_EQ(cmd_rm(1, (char *[]){"gone.txt"}), 0);
+    ASSERT_FALSE(file_exists("gone.txt"));
+
+    index_init(&index);
+    ASSERT_INT_EQ(index_load(&index), 0);
+    ASSERT_NULL(index_find(&index, "gone.txt"));
+    index_free(&index);
+
+    chdir(orig);
+    free(orig);
+}
+
+TEST(rm_missing_path_returns_error) {
+    char *orig = chdir_temp_dir();
+
+    ASSERT_INT_EQ(cmd_init(), 0);
+    write_test_file("keep.txt", "x");
+    ASSERT_INT_EQ(cmd_add(1, (char *[]){"keep.txt"}), 0);
+
+    ASSERT_INT_EQ(cmd_rm(1, (char *[]){"missing.txt"}), 1);
+    ASSERT_TRUE(file_exists("keep.txt"));
+
+    chdir(orig);
+    free(orig);
+}
+
+TEST(mv_renames_file_on_disk_and_in_index) {
+    char *orig = chdir_temp_dir();
+    Index index;
+
+    ASSERT_INT_EQ(cmd_init(), 0);
+    write_test_file("old.txt", "content");
+    ASSERT_INT_EQ(cmd_add(1, (char *[]){"old.txt"}), 0);
+
+    ASSERT_INT_EQ(cmd_mv(2, (char *[]){"old.txt", "new.txt"}), 0);
+    ASSERT_FALSE(file_exists("old.txt"));
+    ASSERT_TRUE(file_exists("new.txt"));
+
+    index_init(&index);
+    ASSERT_INT_EQ(index_load(&index), 0);
+    ASSERT_NULL(index_find(&index, "old.txt"));
+    ASSERT_NOT_NULL(index_find(&index, "new.txt"));
+    index_free(&index);
+
+    chdir(orig);
+    free(orig);
+}
+
+TEST(mv_directory_updates_nested_index_paths) {
+    char *orig = chdir_temp_dir();
+    Index index;
+
+    ASSERT_INT_EQ(cmd_init(), 0);
+    mkdir("src", 0755);
+    write_test_file("src/a.c", "a");
+    write_test_file("src/b.c", "b");
+    ASSERT_INT_EQ(cmd_add(1, (char *[]){"src"}), 0);
+
+    ASSERT_INT_EQ(cmd_mv(2, (char *[]){"src", "lib"}), 0);
+    ASSERT_FALSE(file_exists("src/a.c"));
+    ASSERT_TRUE(file_exists("lib/a.c"));
+    ASSERT_TRUE(file_exists("lib/b.c"));
+
+    index_init(&index);
+    ASSERT_INT_EQ(index_load(&index), 0);
+    ASSERT_NULL(index_find(&index, "src/a.c"));
+    ASSERT_NULL(index_find(&index, "src/b.c"));
+    ASSERT_NOT_NULL(index_find(&index, "lib/a.c"));
+    ASSERT_NOT_NULL(index_find(&index, "lib/b.c"));
+    index_free(&index);
+
+    chdir(orig);
+    free(orig);
+}
+
+TEST(mv_missing_path_returns_error) {
+    char *orig = chdir_temp_dir();
+
+    ASSERT_INT_EQ(cmd_init(), 0);
+    ASSERT_INT_EQ(cmd_mv(2, (char *[]){"missing.txt", "new.txt"}), 1);
+
+    chdir(orig);
+    free(orig);
+}
+
+/* ==========================================================
  * cmd_status  (status output goes to stdout — we verify via
  *             index + working tree state instead)
  * ========================================================== */
@@ -225,21 +338,16 @@ TEST(status_detects_untracked_file) {
 
 TEST(commit_creates_commit_object_updates_head) {
     char *orig = chdir_temp_dir();
-    char head_before[128], head_after[128];
+    char head_after[128];
     FILE *fp;
 
     ASSERT_INT_EQ(cmd_init(), 0);
     write_test_file("init.c", "start");
     ASSERT_INT_EQ(cmd_add(1, (char *[]){"init.c"}), 0);
 
-    /* HEAD should be empty before commit */
-    fp = fopen(".minit/HEAD", "r");
-    if (fp) { fclose(fp); }
-
     ASSERT_INT_EQ(cmd_commit(2, (char *[]){"-m", "initial"}), 0);
 
-    /* HEAD should contain a commit hash now */
-    fp = fopen(".minit/HEAD", "r");
+    fp = fopen(".minit/refs/heads/main", "r");
     ASSERT_NOT_NULL(fp);
     {
         size_t n = fread(head_after, 1, 40, fp);
@@ -288,8 +396,7 @@ TEST(commit_multiple_files) {
     ASSERT_INT_EQ(cmd_add(2, (char *[]){"a.c", "b.c"}), 0);
     ASSERT_INT_EQ(cmd_commit(2, (char *[]){"-m", "multi"}), 0);
 
-    /* Verify HEAD is set */
-    fp = fopen(".minit/HEAD", "r");
+    fp = fopen(".minit/refs/heads/main", "r");
     ASSERT_NOT_NULL(fp);
     {
         char buf[41] = {0};
@@ -343,32 +450,60 @@ TEST(log_after_multiple_commits) {
  * Full end-to-end workflow
  * ========================================================== */
 
-TEST(full_workflow_init_add_commit_log) {
+TEST(fsck_valid_repo_passes) {
     char *orig = chdir_temp_dir();
 
-    /* init */
     ASSERT_INT_EQ(cmd_init(), 0);
-
-    /* write files */
     write_test_file("README.md", "# My Project\n");
     mkdir("src", 0755);
     write_test_file("src/main.c", "int main(void) { return 0; }\n");
     ASSERT_INT_EQ(cmd_add(2, (char *[]){"README.md", "src/main.c"}), 0);
-
-    /* commit */
     ASSERT_INT_EQ(cmd_commit(2, (char *[]){"-m", "first commit"}), 0);
 
-    /* modify and add more */
     write_test_file("src/main.c", "int main(void) { return 42; }\n");
     write_test_file("src/lib.c", "void helper(void) {}\n");
     ASSERT_INT_EQ(cmd_add(2, (char *[]){"src/main.c", "src/lib.c"}), 0);
     ASSERT_INT_EQ(cmd_commit(2, (char *[]){"-m", "second commit"}), 0);
 
-    /* log should show two commits */
     ASSERT_INT_EQ(cmd_log(), 0);
-
-    /* status should be clean (everything committed) */
     ASSERT_INT_EQ(cmd_status(), 0);
+    ASSERT_INT_EQ(cmd_fsck(), 0);
+
+    chdir(orig);
+    free(orig);
+}
+
+TEST(fsck_detects_corrupted_head_commit) {
+    char *orig = chdir_temp_dir();
+    char oid[41] = {0};
+    char path[128];
+
+    ASSERT_INT_EQ(cmd_init(), 0);
+    write_test_file("f.txt", "payload");
+    ASSERT_INT_EQ(cmd_add(1, (char *[]){"f.txt"}), 0);
+    ASSERT_INT_EQ(cmd_commit(2, (char *[]){"-m", "one"}), 0);
+
+    {
+        FILE *fp = fopen(".minit/refs/heads/main", "r");
+        ASSERT_NOT_NULL(fp);
+        ASSERT_SIZE_EQ(fread(oid, 1, 40, fp), 40);
+        oid[40] = '\0';
+        fclose(fp);
+    }
+
+    snprintf(path, sizeof(path), ".minit/objects/%.2s/%s", oid, oid + 2);
+    {
+        FILE *fp = fopen(path, "r+b");
+        ASSERT_NOT_NULL(fp);
+        ASSERT_INT_EQ(fseek(fp, -1, SEEK_END), 0);
+        {
+            unsigned char bad = 'Z';
+            ASSERT_SIZE_EQ(fwrite(&bad, 1, 1, fp), 1);
+        }
+        fclose(fp);
+    }
+
+    ASSERT_INT_EQ(cmd_fsck(), 1);
 
     chdir(orig);
     free(orig);
@@ -380,7 +515,7 @@ SUITE(commands) {
     /* init */
     RUN_TEST(init_creates_minit_directory_structure);
     RUN_TEST(init_twice_is_idempotent);
-    RUN_TEST(init_creates_empty_head);
+    RUN_TEST(init_creates_symbolic_head);
 
     /* add */
     RUN_TEST(add_single_file_stages_it);
@@ -390,6 +525,13 @@ SUITE(commands) {
     RUN_TEST(add_without_init_returns_error);
     RUN_TEST(add_unchanged_file_is_noop);
     RUN_TEST(add_multiple_files_at_once);
+
+    /* rm / mv */
+    RUN_TEST(rm_removes_tracked_file_from_index_and_disk);
+    RUN_TEST(rm_missing_path_returns_error);
+    RUN_TEST(mv_renames_file_on_disk_and_in_index);
+    RUN_TEST(mv_directory_updates_nested_index_paths);
+    RUN_TEST(mv_missing_path_returns_error);
 
     /* status */
     RUN_TEST(status_clean_after_init);
@@ -409,8 +551,9 @@ SUITE(commands) {
     RUN_TEST(log_after_single_commit);
     RUN_TEST(log_after_multiple_commits);
 
-    /* end-to-end */
-    RUN_TEST(full_workflow_init_add_commit_log);
+    /* fsck */
+    RUN_TEST(fsck_valid_repo_passes);
+    RUN_TEST(fsck_detects_corrupted_head_commit);
 }
 
 int main(void) {

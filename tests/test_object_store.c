@@ -213,6 +213,44 @@ TEST(multiple_objects_get_unique_oids) {
     free(orig);
 }
 
+TEST(verify_detects_valid_and_corrupt_object) {
+    char *orig = chdir_temp_dir();
+    char oid[41];
+    char path[128];
+
+    mkdir(".minit", 0755);
+    object_store_init();
+    write_test_file("x.txt", "verify-me");
+
+    ASSERT_INT_EQ(object_store_write_blob_from_file("x.txt", oid), 0);
+    ASSERT_INT_EQ(object_store_verify(oid), 0);
+
+    snprintf(path, sizeof(path), ".minit/objects/%.2s/%s", oid, oid + 2);
+    {
+        FILE *fp = fopen(path, "r+b");
+        ASSERT_NOT_NULL(fp);
+        ASSERT_INT_EQ(fseek(fp, -1, SEEK_END), 0);
+        {
+            unsigned char bad = 'X';
+            ASSERT_SIZE_EQ(fwrite(&bad, 1, 1, fp), 1);
+        }
+        fclose(fp);
+    }
+
+    ASSERT_INT_EQ(object_store_verify(oid), -1);
+
+    chdir(orig);
+    free(orig);
+}
+
+TEST(read_rejects_invalid_oid_format) {
+    char *type = NULL;
+    unsigned char *payload = NULL;
+    size_t len = 0;
+
+    ASSERT_INT_EQ(object_store_read("not-an-oid", &type, &payload, &len), -1);
+}
+
 /* ---- suite ---- */
 
 SUITE(object_store) {
@@ -226,6 +264,8 @@ SUITE(object_store) {
     RUN_TEST(write_empty_blob);
     RUN_TEST(write_blob_large_file);
     RUN_TEST(multiple_objects_get_unique_oids);
+    RUN_TEST(verify_detects_valid_and_corrupt_object);
+    RUN_TEST(read_rejects_invalid_oid_format);
 }
 
 int main(void) {

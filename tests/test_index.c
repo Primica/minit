@@ -192,6 +192,44 @@ TEST(load_nonexistent_index_returns_error) {
     index_free(&idx);
 }
 
+TEST(save_with_lock_roundtrip) {
+    char *orig = chdir_temp_dir();
+    Index write_idx, read_idx;
+
+    mkdir(MINIT_DIR, 0755);
+
+    index_init(&write_idx);
+    ASSERT_INT_EQ(index_upsert(&write_idx, "locked.c", 12, 34, 56,
+                               "1111222233334444555566667777888899990000"), 0);
+    ASSERT_INT_EQ(index_save_with_lock(&write_idx), 0);
+    index_free(&write_idx);
+
+    index_init(&read_idx);
+    ASSERT_INT_EQ(index_load(&read_idx), 0);
+    ASSERT_NOT_NULL(index_find(&read_idx, "locked.c"));
+    index_free(&read_idx);
+
+    chdir(orig);
+    free(orig);
+}
+
+TEST(save_with_lock_fails_if_lock_exists) {
+    char *orig = chdir_temp_dir();
+    Index idx;
+
+    mkdir(MINIT_DIR, 0755);
+    write_test_file(".minit/index.lock", "busy");
+
+    index_init(&idx);
+    ASSERT_INT_EQ(index_upsert(&idx, "x", 1, 2, 3,
+                               "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"), 0);
+    ASSERT_INT_EQ(index_save_with_lock(&idx), -1);
+    index_free(&idx);
+
+    chdir(orig);
+    free(orig);
+}
+
 /* ---- suite ---- */
 
 SUITE(index) {
@@ -209,6 +247,8 @@ SUITE(index) {
     RUN_TEST(save_and_load_roundtrip);
     RUN_TEST(save_and_load_empty_index);
     RUN_TEST(load_nonexistent_index_returns_error);
+    RUN_TEST(save_with_lock_roundtrip);
+    RUN_TEST(save_with_lock_fails_if_lock_exists);
 }
 
 int main(void) {

@@ -3,6 +3,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #define INDEX_MAGIC "MIDX"
 #define INDEX_VERSION 2U
@@ -184,8 +185,8 @@ int index_load(Index *index) {
     return 0;
 }
 
-int index_save(const Index *index) {
-    FILE *fp = fopen(MINIT_INDEX_PATH, "wb");
+static int write_index_file(const char *path, const Index *index) {
+    FILE *fp = fopen(path, "wb");
     uint32_t version = INDEX_VERSION;
     uint32_t count = (uint32_t) index->count;
     size_t i;
@@ -215,5 +216,25 @@ int index_save(const Index *index) {
     }
 
     fclose(fp);
+    return 0;
+}
+
+int index_save(const Index *index) {
+    return write_index_file(MINIT_INDEX_PATH, index);
+}
+
+int index_save_with_lock(const Index *index) {
+    const char *lock_path = ".minit/index.lock";
+    if (access(lock_path, F_OK) == 0) {
+        return -1;
+    }
+    if (write_index_file(lock_path, index) != 0) {
+        unlink(lock_path);
+        return -1;
+    }
+    if (rename(lock_path, MINIT_INDEX_PATH) != 0) {
+        unlink(lock_path);
+        return -1;
+    }
     return 0;
 }
