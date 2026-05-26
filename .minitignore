@@ -1,3 +1,5 @@
 build/
 *.tmp
 .cache
+.git
+.crush
